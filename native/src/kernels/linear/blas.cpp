@@ -216,13 +216,25 @@ int resolve_device(int dev) {
 
 int device_sm(int dev) {
   static std::atomic<int> cache[k_max_devices]{};
-  dev = resolve_device(dev);
+  if (dev < 0) {
+    const cudaError_t status = cudaGetDevice(&dev);
+    if (status == cudaErrorNoDevice) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    CUDA_CHECK(status);
+  }
   if (dev >= 0 && dev < k_max_devices) {
     const int hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
   int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  const cudaError_t major_status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+  if (major_status == cudaErrorNoDevice || (major_status == cudaErrorInvalidDevice && dev == 0)) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  CUDA_CHECK(major_status);
   CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
   const int sm = major * 10 + minor;
   if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);

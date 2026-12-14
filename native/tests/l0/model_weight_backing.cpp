@@ -27,6 +27,11 @@ TensorView view(const std::vector<std::uint16_t>& data, Dtype type, int rows, in
   return {type, {rows, cols}, reinterpret_cast<const std::byte*>(data.data()), data.size() * sizeof(data[0])};
 }
 
+template <class T>
+TensorView vector_view(const std::vector<T>& data, Dtype type, std::vector<std::int64_t> shape) {
+  return {type, std::move(shape), reinterpret_cast<const std::byte*>(data.data()), data.size() * sizeof(T)};
+}
+
 void check_weights(const std::filesystem::path& base, const Safetensors* overlay, const lora::Stack& stack,
                    bool borrowed, std::uint16_t first_half, std::uint16_t second_half) {
   auto owner = std::make_shared<Safetensors>(base);
@@ -148,6 +153,101 @@ void check_int8_and_spill_backing() {
   check::require(leftover == 0, "spilled LayerTable left " + std::to_string(leftover) + " files behind");
 }
 
+void check_qkv_head_reorder() {
+  constexpr int rows = 3 * model::heads * model::head_dim;
+  constexpr int cols = 256;
+  constexpr std::size_t count = std::size_t(rows) * cols;
+  const auto path = check::scratch("backing_qkv_reorder.safetensors");
+  const lora::Linear lin{"diffusion_model.blocks.0.attn.qkv_proj", rows, cols};
+  std::vector<std::uint16_t> words(count);
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) words[std::size_t(r) * cols + c] = static_cast<std::uint16_t>(r);
+  std::vector<float> time_marker{1.f};
+  std::vector<float> curve_table(8, 1.f);
+  write_safetensors(path, Tensors{{"blocks.0.attn.qkv_proj.weight", view(words, Dtype::bf16, rows, cols)},
+                                  {"time_embedder.proj_in.weight", vector_view(time_marker, Dtype::f32, {1})},
+                                  {"adaln_t_table", vector_view(curve_table, Dtype::f32, {1, 8})}});
+  auto owner = std::make_shared<Safetensors>(path);
+  check::require(model::has_legacy_time_embedder(*owner), "legacy time embedder detects per-head QKV layout");
+  Heap detect_heap;
+  std::optional<Safetensors> overlay_owner;
+  const auto detected = model::detail::make_load(path, *owner, {}, detect_heap, nullptr, {}, overlay_owner);
+  check::require(detected.qkv_head_interleaved, "make_load enables legacy QKV normalization");
+  Heap heap;
+  heap.alloc(256);
+  heap.align_granularity();
+  const std::size_t start = heap.used();
+  const std::size_t bytes = count * sizeof(std::uint16_t);
+  heap.reserve_host(start + 256 + bytes);
+  model::detail::Load load{.path = path, .file = *owner, .stack = {}, .heap = heap, .stream = nullptr,
+                           .checkpoint_owner = owner, .root = "", .qkv_head_interleaved = true};
+  load.block_host_direct = true;
+  load.block_base_offset = start;
+  load.block_stage_bytes = 256 + bytes;
+  load.alloc(256);
+  const auto loaded = model::detail::load_linear(load, lin, linear::Format::bf16);
+  for (int head = 0; head < model::heads; ++head)
+    for (int part = 0; part < 3; ++part)
+      for (int within = 0; within < model::head_dim; ++within) {
+        const int src = (head * 3 + part) * model::head_dim + within;
+        const int dst = part * model::heads * model::head_dim + head * model::head_dim + within;
+        const auto* row = static_cast<const std::uint16_t*>(loaded.codes) + std::size_t(dst) * cols;
+        for (int c = 0; c < cols; ++c)
+          check::require(row[c] == static_cast<std::uint16_t>(src), "BF16 QKV row permutation mismatch");
+      }
+  check::require(heap.borrowed_bytes() == 0, "reordered QKV must not alias the checkpoint");
+  std::filesystem::remove(path);
+
+  const auto i8_path = check::scratch("backing_qkv_i8_reorder.safetensors");
+  std::vector<std::int8_t> codes(count);
+  std::vector<float> scales(rows);
+  for (int r = 0; r < rows; ++r) {
+    scales[r] = static_cast<float>(r + 1);
+    for (int c = 0; c < cols; ++c) codes[std::size_t(r) * cols + c] = static_cast<std::int8_t>(r);
+  }
+  const std::string quant_json = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
+  const std::vector<std::uint8_t> quant_bytes(quant_json.begin(), quant_json.end());
+  write_safetensors(i8_path,
+                    Tensors{{"blocks.0.attn.qkv_proj.weight", vector_view(codes, Dtype::i8, {rows, cols})},
+                            {"blocks.0.attn.qkv_proj.weight_scale", vector_view(scales, Dtype::f32, {rows, 1})},
+                            {"blocks.0.attn.qkv_proj.comfy_quant",
+                             vector_view(quant_bytes, Dtype::u8, {static_cast<std::int64_t>(quant_bytes.size())})}});
+  auto i8_owner = std::make_shared<Safetensors>(i8_path);
+  Heap i8_heap;
+  i8_heap.alloc(256);
+  i8_heap.align_granularity();
+  const std::size_t i8_start = i8_heap.used();
+  const std::size_t qbytes = linear::weight_bytes(linear::Format::int8, rows, cols);
+  i8_heap.reserve_host(i8_start + 256 + qbytes);
+  model::detail::Load i8_load{.path = i8_path, .file = *i8_owner, .stack = {}, .heap = i8_heap, .stream = nullptr,
+                              .checkpoint_owner = i8_owner, .root = "", .qkv_head_interleaved = true};
+  i8_load.block_host_direct = true;
+  i8_load.block_base_offset = i8_start;
+  i8_load.block_stage_bytes = 256 + qbytes;
+  i8_load.alloc(256);
+  const auto i8 = model::detail::load_linear(i8_load, lin, linear::Format::int8);
+  const auto* got_codes = static_cast<const std::int8_t*>(i8.codes);
+  for (int head = 0; head < model::heads; ++head)
+    for (int part = 0; part < 3; ++part)
+      for (int within = 0; within < model::head_dim; ++within) {
+        const int src = (head * 3 + part) * model::head_dim + within;
+        const int dst = part * model::heads * model::head_dim + head * model::head_dim + within;
+        check::require(i8.scale[dst] == static_cast<float>(src + 1), "INT8 QKV scale permutation mismatch");
+        for (int c = 0; c < cols; ++c)
+          check::require(got_codes[std::size_t(dst) * cols + c] == static_cast<std::int8_t>(src),
+                         "INT8 QKV code permutation mismatch");
+      }
+  std::filesystem::remove(i8_path);
+
+  const auto standard_path = check::scratch("backing_qkv_standard.safetensors");
+  const std::vector<float> table(8, 1.f);
+  write_safetensors(standard_path,
+                    Tensors{{"adaln_t_table", vector_view(table, Dtype::f32, {1, 8})}});
+  const Safetensors standard(standard_path);
+  check::require(!model::has_legacy_time_embedder(standard), "pruned curve table must not imply legacy QKV layout");
+  std::filesystem::remove(standard_path);
+}
+
 }
 
 int main() {
@@ -178,5 +278,6 @@ int main() {
     check_weights(base, nullptr, {}, false, 0x4040, 0x4040);
     for (const auto& file : {base, alt, lora_path}) std::filesystem::remove(file);
     check_int8_and_spill_backing();
+    check_qkv_head_reorder();
   });
 }

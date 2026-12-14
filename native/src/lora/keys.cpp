@@ -22,8 +22,10 @@ const T* shift_ptr(const T* p, std::intptr_t d) noexcept {
 namespace detail {
 
 std::optional<double> metadata_alpha(const Safetensors& map, const std::filesystem::path& path) {
-  const auto it = map.metadata().find("lora_alpha");
-  if (it == map.metadata().end() || it->second.empty()) return std::nullopt;
+  const auto& metadata = map.metadata();
+  auto it = metadata.find("lora_alpha");
+  if (it == metadata.end()) it = metadata.find("alpha");
+  if (it == metadata.end() || it->second.empty()) return std::nullopt;
   try {
     std::size_t end = 0;
     const double v = std::stod(it->second, &end);

@@ -9,6 +9,7 @@
 #include "core/ring.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
+#include "kernels/linear/blas.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -52,7 +53,8 @@ using parse::number;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {
-  return spark::sparse_rows(layout) >= attn::k_spark_min_sparse_rows &&
+  return (linear::device_sm() == 0 || linear::device_sm() >= 75) &&
+         spark::sparse_rows(layout) >= attn::k_spark_min_sparse_rows &&
          layout.rows <= attn::k_spark_max_rows;
 }
 
@@ -60,7 +62,8 @@ void log_spark_fallback(const plan::Layout& layout) {
   log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark::sparse_rows(layout)) +
                   " rows=" + std::to_string(layout.rows) +
                   " valid_sparse>=" + std::to_string(attn::k_spark_min_sparse_rows) +
-                  " max_rows=" + std::to_string(attn::k_spark_max_rows));
+                  " max_rows=" + std::to_string(attn::k_spark_max_rows) +
+                  (linear::device_sm() > 0 && linear::device_sm() < 75 ? " reason=sm<75" : ""));
 }
 
 int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {

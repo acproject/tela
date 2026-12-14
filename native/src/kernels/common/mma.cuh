@@ -19,6 +19,48 @@ __device__ __forceinline__ uint32_t pack_f16x2_scaled(float2 f, float s) {
 }
 #endif
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+// shortcut: scalar/shuffle fallback for sm_70; use native m16n8k8/ldmatrix when raising the minimum to sm_75.
+__device__ __forceinline__ float f16_word_elem(uint32_t word, int i) {
+  return __half2float(__ushort_as_half(static_cast<unsigned short>(word >> (16 * i))));
+}
+
+static __device__ __noinline__ void mma_m16n8k8_f16_volta(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+  const int lane = threadIdx.x & 31;
+  const int group = lane >> 2;
+  const int pair = lane & 3;
+  float a_lo = 0.f, a_hi = 0.f, b[2] = {0.f, 0.f};
+#pragma unroll 1
+  for (int k = 0; k < 8; ++k) {
+    const int q = k >> 1;
+    const uint32_t wa0 = __shfl_sync(0xffffffffu, a0, group * 4 + q);
+    const uint32_t wa1 = __shfl_sync(0xffffffffu, a1, group * 4 + q);
+    a_lo = f16_word_elem(wa0, k & 1);
+    a_hi = f16_word_elem(wa1, k & 1);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int n = 2 * pair + j;
+      const uint32_t wb = __shfl_sync(0xffffffffu, b0, n * 4 + q);
+      b[j] = f16_word_elem(wb, k & 1);
+    }
+    d[0] = fmaf(a_lo, b[0], d[0]);
+    d[1] = fmaf(a_lo, b[1], d[1]);
+    d[2] = fmaf(a_hi, b[0], d[2]);
+    d[3] = fmaf(a_hi, b[1], d[3]);
+  }
+}
+#endif
+
+__device__ __forceinline__ void mma_m16n8k8_f16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(b0));
+#else
+  mma_m16n8k8_f16_volta(d, a0, a1, b0);
+#endif
+}
+
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
                                                  uint32_t b0, uint32_t b1) {
@@ -28,12 +70,8 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
-  asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[2]), "r"(a[3]), "r"(b1));
+  mma_m16n8k8_f16(d, a[0], a[1], b0);
+  mma_m16n8k8_f16(d, a[2], a[3], b1);
 #endif
 }
 
@@ -82,6 +120,50 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t 
 #endif
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+__device__ __forceinline__ int signed_byte(uint32_t w, int i) {
+  return static_cast<int>(static_cast<int8_t>((w >> (8 * i)) & 0xffu));
+}
+
+template <bool U8A, bool Saturate>
+static __device__ __noinline__ void mma_m8n8k16_volta(int32_t& d0, int32_t& d1, uint32_t a, uint32_t b) {
+  const int lane = threadIdx.x & 31;
+  const int group = lane >> 2;
+  const int pair = lane & 3;
+  if constexpr (Saturate) {
+    int64_t acc[2] = {d0, d1};
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t wa = __shfl_sync(0xffffffffu, a, group * 4 + q);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t wb = __shfl_sync(0xffffffffu, b, (2 * pair + j) * 4 + q);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int av = U8A ? int((wa >> (8 * i)) & 0xffu) : signed_byte(wa, i);
+          acc[j] += int64_t(av) * signed_byte(wb, i);
+        }
+      }
+    }
+    d0 = acc[0] < INT32_MIN ? INT32_MIN : acc[0] > INT32_MAX ? INT32_MAX : int32_t(acc[0]);
+    d1 = acc[1] < INT32_MIN ? INT32_MIN : acc[1] > INT32_MAX ? INT32_MAX : int32_t(acc[1]);
+  } else {
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+      uint32_t wa = __shfl_sync(0xffffffffu, a, group * 4 + q);
+      if constexpr (U8A) wa ^= 0x80808080u;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t wb = __shfl_sync(0xffffffffu, b, (2 * pair + j) * 4 + q);
+        int32_t& d = j == 0 ? d0 : d1;
+        d = __dp4a(int(wa), int(wb), d);
+        if constexpr (U8A) d += 128 * __dp4a(int(wb), 0x01010101, 0);
+      }
+    }
+  }
+}
+#endif
+
 // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); volatile stops sm_120 fragment hoisting spills.
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
@@ -90,19 +172,20 @@ __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t 
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+               : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(b0));
+  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+               : "+r"(d[0]), "+r"(d[1]) : "r"(a[2]), "r"(b1));
+  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+               : "+r"(d[2]), "+r"(d[3]) : "r"(a[1]), "r"(b0));
+  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+               : "+r"(d[2]), "+r"(d[3]) : "r"(a[3]), "r"(b1));
 #else
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[0]), "+r"(d[1])
-               : "r"(a[0]), "r"(b0));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[0]), "+r"(d[1])
-               : "r"(a[2]), "r"(b1));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[2]), "+r"(d[3])
-               : "r"(a[1]), "r"(b0));
-  asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-               : "+r"(d[2]), "+r"(d[3])
-               : "r"(a[3]), "r"(b1));
+  mma_m8n8k16_volta<false, false>(d[0], d[1], a[0], b0);
+  mma_m8n8k16_volta<false, false>(d[0], d[1], a[2], b1);
+  mma_m8n8k16_volta<false, false>(d[2], d[3], a[1], b0);
+  mma_m8n8k16_volta<false, false>(d[2], d[3], a[3], b1);
 #endif
 }
 
@@ -113,36 +196,76 @@ __device__ __forceinline__ void mma_m16n8k32_s8_sat(int32_t (&d)[4], const uint3
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1]) : "r"(a[2]), "r"(b1));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3]) : "r"(a[1]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3]) : "r"(a[3]), "r"(b1));
 #else
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[0]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[2]), "r"(b1));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[3]), "r"(b1));
+  mma_m8n8k16_volta<false, true>(d[0], d[1], a[0], b0);
+  mma_m8n8k16_volta<false, true>(d[0], d[1], a[2], b1);
+  mma_m8n8k16_volta<false, true>(d[2], d[3], a[1], b0);
+  mma_m8n8k16_volta<false, true>(d[2], d[3], a[3], b1);
 #endif
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+__device__ __forceinline__ uint32_t ldmatrix_row_addr(uint32_t addr, int matrix, int row) {
+  return __shfl_sync(0xffffffffu, addr, matrix * 8 + row);
+}
+
+__device__ __forceinline__ uint32_t ldmatrix_load_pair(uint32_t addr, int col_pair) {
+  const auto* p = reinterpret_cast<const uint16_t*>(__cvta_shared_to_generic(addr + col_pair * 4));
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 16);
+}
+
+static __device__ __noinline__ void ldmatrix_volta(uint32_t* r, int count, uint32_t addr, bool trans) {
+  const int lane = threadIdx.x & 31;
+  const int row = lane >> 2;
+  const int pair = lane & 3;
+#pragma unroll 1
+  for (int m = 0; m < 4; ++m) {
+    if (m >= count) break;
+    if (!trans) {
+      const uint32_t base = ldmatrix_row_addr(addr, m, row);
+      r[m] = ldmatrix_load_pair(base, pair);
+    } else {
+      const uint32_t base0 = ldmatrix_row_addr(addr, m, 2 * pair);
+      const uint32_t base1 = ldmatrix_row_addr(addr, m, 2 * pair + 1);
+      const auto* p0 = reinterpret_cast<const uint16_t*>(__cvta_shared_to_generic(base0 + row * 2));
+      const auto* p1 = reinterpret_cast<const uint16_t*>(__cvta_shared_to_generic(base1 + row * 2));
+      r[m] = uint32_t(*p0) | (uint32_t(*p1) << 16);
+    }
+  }
+}
+#endif
+
 // Lanes 0..15 supply row addresses for two 8x8 b16 matrices; every lane receives its MMA fragment pair.
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                : "=r"(r[0]), "=r"(r[1])
                : "r"(addr)
                : "memory");
+#else
+  ldmatrix_volta(r, 2, addr, false);
+#endif
 }
 
 // Lanes 0..31 supply row addresses for four 8x8 b16 matrices (matrix = lane/8, row = lane%8).
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr)
                : "memory");
+#else
+  ldmatrix_volta(r, 4, addr, false);
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
@@ -150,10 +273,14 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_p
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr)
                : "memory");
+#else
+  ldmatrix_volta(r, 4, addr, true);
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {

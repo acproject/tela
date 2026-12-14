@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -40,6 +41,7 @@ struct Load {
   std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::shared_ptr<const UnprunedAdaln> unpruned_adaln{};
   std::string_view root = detail::root;
+  bool qkv_head_interleaved = false;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
   std::string_view overlay_root = "";
@@ -77,6 +79,7 @@ struct ResolvedTensor {
   const std::filesystem::path* path = nullptr;
   std::string name;
   bool swap_row_halves = false;
+  bool qkv_head_interleaved = false;
 };
 
 struct OverlayMatch {
@@ -89,6 +92,40 @@ void swap_row_halves(T* data, int rows, std::size_t row_elems) {
   if (rows < 0 || (rows & 1) != 0) throw std::runtime_error("swap_row_halves: row count must be even");
   const std::size_t half = std::size_t(rows / 2) * row_elems;
   std::rotate(data, data + half, data + 2 * half);
+}
+
+inline int qkv_legacy_source_row(int dst_row) {
+  constexpr int inner = heads * head_dim;
+  const int part = dst_row / inner;
+  const int head = (dst_row % inner) / head_dim;
+  return (head * 3 + part) * head_dim + dst_row % head_dim;
+}
+
+inline void check_qkv_rows(int rows) {
+  if (rows != 3 * heads * head_dim)
+    throw std::runtime_error("qkv head reorder: expected " + std::to_string(3 * heads * head_dim) + " rows, got " +
+                             std::to_string(rows));
+}
+
+template <class T>
+void reorder_qkv_heads(T* data, int rows, int cols) {
+  check_qkv_rows(rows);
+  std::vector<T> source(data, data + std::size_t(rows) * cols);
+  for (int dst = 0; dst < rows; ++dst)
+    std::copy_n(source.begin() + std::size_t(qkv_legacy_source_row(dst)) * cols, cols,
+                data + std::size_t(dst) * cols);
+}
+
+inline void reorder_qkv_bytes(std::byte* dst, const std::byte* src, int rows, std::size_t row_bytes) {
+  check_qkv_rows(rows);
+  for (int dst_row = 0; dst_row < rows; ++dst_row)
+    std::memcpy(dst + std::size_t(dst_row) * row_bytes,
+                src + std::size_t(qkv_legacy_source_row(dst_row)) * row_bytes, row_bytes);
+}
+
+inline bool is_qkv_projection(std::string_view rel_name) {
+  return rel_name.ends_with(".attn.qkv_proj.weight") &&
+         (rel_name.starts_with("blocks.") || rel_name.starts_with("token_refiner.blocks."));
 }
 
 inline std::string_view detect_root(const Safetensors& file) noexcept { return detect_h3_root(file); }

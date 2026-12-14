@@ -18,6 +18,14 @@
       }
     },
     {
+      "name": "sm70",
+      "inherits": "dev",
+      "displayName": "Tesla V100 only (sm_70, CUDA 12.x; compatibility fallbacks)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "70"
+      }
+    },
+    {
       "name": "sm86",
       "inherits": "dev",
       "displayName": "RTX 3090 only (fast inner loop)",
@@ -90,6 +98,10 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sm70",
+      "configurePreset": "sm70"
     },
     {
       "name": "sm86",

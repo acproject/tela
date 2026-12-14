@@ -334,18 +334,34 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 
 __device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                : "=r"(r0), "=r"(r1)
                : "r"(addr));
+#else
+  std::uint32_t r[2];
+  tela::kernels::ldmatrix_x2(r, tela::kernels::smem_addr(smem_ptr));
+  r0 = r[0];
+  r1 = r[1];
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
                                                    std::uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                : "r"(addr));
+#else
+  std::uint32_t r[4];
+  tela::kernels::ldmatrix_x4(r, tela::kernels::smem_addr(smem_ptr));
+  r0 = r[0];
+  r1 = r[1];
+  r2 = r[2];
+  r3 = r[3];
+#endif
 }
 
 __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
@@ -353,13 +369,14 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
                                                      std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                                      std::uint32_t b1) {
   const std::int32_t z = 0;
+  (void)z;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k64.row.col.satfinite.s32.s4.s4.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
       : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
                : "=r"(d0), "=r"(d1)
                : "r"(a0), "r"(b0), "r"(z), "r"(z));
@@ -372,6 +389,9 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d2), "+r"(d3)
                : "r"(a3), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -385,7 +405,7 @@ __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d0), "+r"(d1)
                : "r"(a0), "r"(b0));
@@ -398,6 +418,9 @@ __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d2), "+r"(d3)
                : "r"(a3), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 

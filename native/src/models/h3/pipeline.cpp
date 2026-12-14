@@ -24,6 +24,7 @@
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
 #include "models/h3/video_vae.h"
+#include "kernels/linear/blas.h"
 
 #include <cuda_runtime.h>
 
@@ -110,6 +111,11 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
 
 plan::Settings effective_attention(const model::Options& options) {
   plan::Settings s = options.attention;
+  const int sm = linear::device_sm();
+  if (sm > 0 && sm < 75) {
+    s.variant = plan::Variant::dense;
+    s.cuda_graph = plan::CudaGraph::off;
+  }
   if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit) {
     s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
   }

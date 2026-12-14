@@ -211,6 +211,10 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     }
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
+    if (profile.facts.cc > 0 && profile.facts.cc < 80 && plan.target_format == linear::Format::int8) {
+      throw parse::ValidationError(
+          "ideogram4: dit=int8 D256 QKV+RoPE requires sm_80+; use --quant dit=bf16 on V100 (unvalidated)", "quant");
+    }
     plan.te_precision = resolve_text_precision(plan.te_path, plan.opts);
 
     {

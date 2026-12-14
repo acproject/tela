@@ -65,6 +65,7 @@ void test_dram_peak() {
 int main() {
   return check::run("gpu_pick", [] {
     test_dram_peak();
+    const gpu::Facts v100 = facts(70, 80, 6, 32);
     const gpu::Facts rtx3090 = facts(86, 82, 6, 24);
     const gpu::Facts rtx4090 = facts(89, 128, 72, 24);
     const gpu::Facts h100 = facts(90, 132, 50, 80);
@@ -122,6 +123,16 @@ int main() {
     }
 
     const gpu::Overrides explicit_w4a4{.weights = linear::Format::int4, .linear = linear::Path::base};
+    check::require(gpu::name(gpu::pick(v100, {}).precision) == "int8.base.mma_int8.mma_int8",
+                   "V100 defaults to the compatibility INT8 path");
+    check::require(!gpu::supported(linear::Format::int4, linear::Path::base, v100) &&
+                       gpu::supported(linear::Format::int4, linear::Path::w4a8, v100),
+                   "V100 has no s4 MMA but keeps W4A8 capability reporting");
+    const std::string v100_w4a4 = check::error_of([&] { gpu::pick(v100, explicit_w4a4); });
+    check::require(v100_w4a4.find("requires sm_75..sm_89") != std::string::npos &&
+                       v100_w4a4.find("dit=w4a8") != std::string::npos,
+                   "V100 W4A4 fails before loading weights, got: " + v100_w4a4);
+
     check::require(gpu::name(gpu::pick(rtx3090, explicit_w4a4).precision) == "int4.base.mma_int8.mma_int8",
                    "explicit dit=w4a4 succeeds on sm_86");
     check::require(gpu::name(gpu::pick(rtx4090, explicit_w4a4).precision) == "int4.base.mma_fp8.mma_fp8",
@@ -219,6 +230,10 @@ int main() {
 
     model::Options vae_int4_opts{};
     vae_int4_opts.vae_decode_precision = vae::DecodePrecision::int4;
+    const std::string v100_vae = check::error_of([&] { model::pick_profile(v100, vae_int4_opts); });
+    check::require(v100_vae.find("vae-video-dec=int4") != std::string::npos &&
+                       v100_vae.find("requires sm_75..sm_89") != std::string::npos,
+                   "V100 VAE INT4 fails before loading, got: " + v100_vae);
     check::require(gpu::name(model::pick_profile(rtx3090, vae_int4_opts).precision) == "int8.base.mma_int8.mma_int8",
                    "vae-video-dec=int4 allowed on sm_86");
     check::require(gpu::name(model::pick_profile(rtx4090, vae_int4_opts).precision) == "int8.base.mma_fp8.mma_fp8",

@@ -94,7 +94,7 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
   if (!supported(p.weights, p.linear, facts)) {
     if (p.weights == linear::Format::int4 && p.linear == linear::Path::base) {
       throw std::runtime_error("dit=w4a4 is unsupported on compute capability " + cc_label(facts.cc) +
-                               " (s4x4 MMA removed on sm_90+); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
+                               " (requires sm_75..sm_89); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
     }
     throw std::runtime_error("dit=" + std::string(label(p.weights)) + " with linear=" + std::string(label(p.linear)) +
                              " is unsupported on compute capability " + cc_label(facts.cc));
@@ -112,7 +112,9 @@ bool supported(linear::Path, const Facts&) { return true; }
 bool supported(linear::Format format, linear::Path path, const Facts& facts) {
   if (format == linear::Format::nvfp4)
     return (path == linear::Path::base || path == linear::Path::w4a8) && facts.has_fp4;
-  return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
+  if (format == linear::Format::int4 && path == linear::Path::base)
+    return facts.cc == 0 || (facts.cc >= 75 && facts.cc < 90);
+  return true;
 }
 bool supported(attn::Path path, const Facts& facts) {
   if (path == attn::Path::mma_fp8) return facts.has_fp8;

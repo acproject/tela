@@ -11,6 +11,7 @@
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "kernels/conv/conv.h"
+#include "kernels/linear/blas.h"
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 
@@ -281,7 +282,9 @@ struct Encoder::Impl {
   }
 
   conv::Format format_of(const ConvSpec& s) const {
-    if (precision == EncodePrecision::int8_levels01 && s.level >= 0 && s.level <= 5 && !s.is_1x1) {
+    const int sm = linear::device_sm();
+    if ((sm == 0 || sm >= 75) && precision == EncodePrecision::int8_levels01 && s.level >= 0 && s.level <= 5 &&
+        !s.is_1x1) {
       if (s.name == "encoder.down.0.block.0.conv1") return conv::Format::fp16;
       return conv::Format::int8_rot;
     }

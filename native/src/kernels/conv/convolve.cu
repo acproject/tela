@@ -72,7 +72,7 @@ struct Tile {
       cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages, typename Ops::Math,
       cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
 
-  static constexpr bool legacy_sm75 = LegacySm75;
+  [[maybe_unused]] static constexpr bool legacy_sm75 = LegacySm75;
   static constexpr int threads = Kernel::kThreadCount;
   static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
@@ -81,6 +81,10 @@ struct Tile {
 // Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
 template <Format format, class Tile>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  (void)params;
+  (void)epilogue;
+#else
   // Turing tiles and sm_80+ tiles are mutually exclusive per arch: compiling the dead one only inflates the
   // cubin (LegacySm75 tiles spill ~1.9 KB of stack on sm_120, Sm80 tiles spill on sm_75).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
@@ -201,7 +205,9 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   } else {
     (void)params;
     (void)epilogue;
-  }}
+  }
+#endif
+}
 
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
@@ -247,9 +253,77 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   CUDA_CHECK(cudaGetLastError());
 }
 
+// shortcut: direct sm_70 convolution is deliberately slow; replace with Volta tensor-op tiles for video encode speed.
+template <Format format>
+__global__ void volta_conv_kernel(const Input x, const Weight w, int z, int p, int q, int stride_t, int stride_hw,
+                                  const __half* residual, __half* y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  (void)x; (void)w; (void)z; (void)p; (void)q; (void)stride_t; (void)stride_hw; (void)residual; (void)y;
+  return;
+#endif
+  const int out_k = blockIdx.x * 32 + threadIdx.x;
+  if (out_k >= w.k) return;
+  const int spatial = p * q;
+  const int z0 = blockIdx.y;
+  const int n = blockIdx.z;
+  const float xs = format == Format::int8 && x.scale ? x.scale[n] : 1.f;
+  const float ws = format == Format::int8 && w.scale ? w.scale[out_k] : 1.f;
+  for (int rem = threadIdx.y; rem < spatial; rem += blockDim.y) {
+    const int p0 = rem / q, q0 = rem - p0 * q;
+    const std::size_t out_row = (std::size_t(n) * z + z0) * spatial + p0 * q + q0;
+    float acc = 0.f;
+    for (int dt = 0; dt < w.t; ++dt) {
+      for (int dr = 0; dr < w.r; ++dr) {
+        for (int ds = 0; ds < w.s; ++ds) {
+          const int it = z0 * stride_t + dt;
+          const int ih = p0 * stride_hw + dr;
+          const int iw = q0 * stride_hw + ds;
+          const std::size_t xbase =
+              (((std::size_t(n) * x.shape.d + it) * x.shape.h + ih) * x.shape.w + iw) * w.c;
+          const std::size_t wbase = (((std::size_t(out_k) * w.t + dt) * w.r + dr) * w.s + ds) * w.c;
+          for (int c = 0; c < w.c; ++c) {
+            float xv, wv;
+            if constexpr (format == Format::int8) {
+              xv = static_cast<const std::int8_t*>(x.codes)[xbase + c];
+              wv = static_cast<const std::int8_t*>(w.codes)[wbase + c];
+            } else {
+              xv = __half2float(reinterpret_cast<const __half*>(x.codes)[xbase + c]);
+              wv = __half2float(reinterpret_cast<const __half*>(w.codes)[wbase + c]);
+            }
+            acc = fmaf(xv, wv, acc);
+          }
+        }
+      }
+    }
+    float out = acc * xs * ws + (w.bias ? w.bias[out_k] : 0.f);
+    const std::size_t at = out_row * w.k + out_k;
+    if (residual) out += __half2float(residual[at]);
+    y[at] = __float2half_rn(out);
+  }
+}
+
+template <Format format>
+void launch_volta(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
+                  cudaStream_t stream) {
+  TELA_CHECK(x.codes && w.codes && y && x.shape.c == w.c && w.c > 0 && w.k > 0 && stride_t > 0 && stride_hw > 0,
+             "volta convolve: invalid tensors or strides");
+  if constexpr (format == Format::int8) TELA_CHECK(x.scale && w.scale, "volta convolve: int8 requires scales");
+  const int z = (x.shape.d - w.t) / stride_t + 1;
+  const int p = (x.shape.h - w.r) / stride_hw + 1;
+  const int q = (x.shape.w - w.s) / stride_hw + 1;
+  if (x.shape.n <= 0 || z <= 0 || p <= 0 || q <= 0) return;
+  const dim3 grid(div_up(w.k, 32), z, x.shape.n);
+  volta_conv_kernel<format><<<grid, dim3(32, 8), 0, stream>>>(x, w, z, p, q, stride_t, stride_hw, residual, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
               cudaStream_t stream) {
+  if (kernels::device_cc() < 75) {
+    launch_volta<format>(x, w, stride_t, stride_hw, residual, y, stream);
+    return;
+  }
   constexpr int bk = format == Format::int8 ? 64 : 32;
   const Shape in = x.shape;
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;

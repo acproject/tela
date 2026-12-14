@@ -491,18 +491,19 @@ void test_dtypes_and_alpha_encodings(const fs::path& dir, int& cases) {
     ++cases;
   }
   {
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
       StBuilder st;
       st.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {R, K}, a);
       st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {M, R}, b);
       if (mode == 0) st.add_scalar<std::int32_t>("blocks.0.attn.out_proj.alpha", Dtype::i32, 8, false);
       else if (mode == 1) st.add_scalar<std::int64_t>("blocks.0.attn.out_proj.alpha", Dtype::i64, 12, true);
-      else st.add_meta("lora_alpha", "16");
+      else if (mode == 2) st.add_meta("lora_alpha", "16");
+      else st.add_meta("alpha", "8");
       const fs::path p = dir / ("alpha_mode_" + std::to_string(mode) + ".safetensors");
       st.write(p);
       const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
       const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-      const double want = mode == 0 ? 2.0 : (mode == 1 ? 3.0 : 4.0);
+      const double want = mode == 0 ? 2.0 : (mode == 1 ? 3.0 : (mode == 2 ? 4.0 : 2.0));
       require(near(hf.items[0].scale, want, 1e-5), "int/meta alpha");
     }
     ++cases;

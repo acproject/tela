@@ -39,33 +39,40 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const TensorView& codes = res.file->at(res.name);
-  auto upload_raw = [&](void* to, const TensorView& view) {
-    if (!res.swap_row_halves) {
+  const bool reorder = res.qkv_head_interleaved;
+  auto upload_raw = [&](void* to, const TensorView& view, int cols) {
+    if (!res.swap_row_halves && !reorder) {
       upload(l, to, res.file->slice(view));
       return;
     }
     if (linear.rows <= 0 || view.bytes % std::size_t(linear.rows) != 0)
-      throw std::runtime_error("swap_row_halves: byte size not divisible by rows for " + res.name);
-    std::vector<std::byte> swapped(view.bytes);
-    std::memcpy(swapped.data(), view.data, view.bytes);
-    swap_row_halves(swapped.data(), linear.rows, view.bytes / std::size_t(linear.rows));
-    upload(l, to, swapped.data(), swapped.size());
+      throw std::runtime_error("weight row stride is not integral for " + res.name);
+    const std::size_t row_bytes = view.bytes / std::size_t(linear.rows);
+    if (reorder && row_bytes != std::size_t(cols) && row_bytes != std::size_t(cols) * 2 &&
+        row_bytes != std::size_t(cols) * 4)
+      throw std::runtime_error("qkv head reorder: unexpected row bytes for " + res.name);
+    std::vector<std::byte> reordered(view.bytes);
+    if (reorder) reorder_qkv_bytes(reordered.data(), view.data, linear.rows, row_bytes);
+    else std::memcpy(reordered.data(), view.data, view.bytes);
+    if (res.swap_row_halves) swap_row_halves(reordered.data(), linear.rows, row_bytes);
+    upload(l, to, reordered.data(), reordered.size());
   };
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
     read_into(*res.file, res.name, converted.data(), count);
     if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
+    if (reorder) reorder_qkv_heads(converted.data(), linear.rows, linear.cols);
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
-  } else if (!res.swap_row_halves && dst.scale && !l.block_host_direct && !l.block_dev_copies && l.uploader) {
+  } else if (!res.swap_row_halves && !reorder && dst.scale && !l.block_host_direct && !l.block_dev_copies && l.uploader) {
     const TensorView& sc = res.file->at(res.name + "_scale");
     const DevCopy pair[2] = {{dst.codes, res.file->slice(codes)}, {dst.scale, res.file->slice(sc)}};
     l.uploader->upload_batch(pair, l.stream);
     return;
   } else {
-    upload_raw(dst.codes, codes);
+    upload_raw(dst.codes, codes, linear.cols);
   }
-  if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
+  if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"), 1);
 }
 
 }
@@ -78,7 +85,7 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
       l.checkpoint_owner) {
     const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
     const TensorView& codes = res.file->at(res.name);
-    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves) {
+    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves && !res.qkv_head_interleaved) {
       if (target == Format::bf16 && codes.dtype == Dtype::bf16) {
         const ByteSource src = res.file->slice(codes);
         if (src.file) {
@@ -234,11 +241,14 @@ Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file,
       .stream = stream,
       .uploader = uploader,
       .root = detect_root(file),
+      .qkv_head_interleaved = has_legacy_time_embedder(file),
       .overlay_path = overlay_owner ? &adapter_overlay : nullptr,
       .overlay = overlay_owner ? &*overlay_owner : nullptr,
       .overlay_root = overlay_owner ? detect_overlay_root(*overlay_owner) : std::string_view(""),
   };
   check_counts(l);
+  if (l.qkv_head_interleaved)
+    log("dit_load", "legacy per-head QKV layout: normalizing Q/K/V rows");
   if (!has_tensor(l, "adaln_t_table")) {
     l.unpruned_adaln = build_unpruned_adaln(l.file, l.root, l.path);
     if (l.unpruned_adaln) {
@@ -269,10 +279,12 @@ ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool cou
   if (l.overlay != nullptr) {
     if (auto match = resolve_overlay_name(*l.overlay, l.overlay_root, rel_name)) {
       if (count_hit) ++l.overlay_hits;
-      return {l.overlay, l.overlay_path, std::move(match->name), match->swap_row_halves};
+      return {l.overlay, l.overlay_path, std::move(match->name), match->swap_row_halves, false};
     }
   }
-  return {&l.file, &l.path, std::string(l.root) + std::string(rel_name), false};
+  const std::string name = std::string(l.root) + std::string(rel_name);
+  const bool reorder = l.qkv_head_interleaved && is_qkv_projection(rel_name) && l.file.has(name);
+  return {&l.file, &l.path, std::move(name), false, reorder};
 }
 
 bool has_tensor(const Load& l, std::string_view rel_name) {
@@ -384,7 +396,7 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
   if (!is_patched && stored == Format::bf16) {
     const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
     const TensorView& v = res.file->at(res.name);
-    if (v.dtype == Dtype::bf16 && !res.swap_row_halves)
+    if (v.dtype == Dtype::bf16 && !res.swap_row_halves && !res.qkv_head_interleaved)
       return {Bf16Source::raw_host, res.file->slice(v), nullptr, bytes};
     __nv_bfloat16* dst = host_dst;
     if (!dst) {
@@ -393,6 +405,7 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
     }
     read_into(*res.file, res.name, dst, count);
     if (res.swap_row_halves) swap_row_halves(dst, lin.rows, std::size_t(lin.cols));
+    if (res.qkv_head_interleaved) reorder_qkv_heads(dst, lin.rows, lin.cols);
     return {Bf16Source::host_buf, {}, nullptr, bytes};
   }
   load_folded_fp32(l, lin);

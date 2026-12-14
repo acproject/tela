@@ -964,7 +964,7 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
       !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
-                             " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");
+                             " (requires sm_75..sm_89); use --quant vae-video-dec=int8");
   }
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {

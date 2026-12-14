@@ -25,9 +25,14 @@ inline std::string_view detect_h3_root(const Safetensors& file) noexcept {
                                                                                   : k_h3_default_root;
 }
 
+inline bool has_legacy_time_embedder(const Safetensors& file) noexcept {
+  const std::string r(detect_h3_root(file));
+  return file.has(r + "time_embedder.proj_in.weight");
+}
+
 inline bool is_unpruned_adaln_checkpoint(const Safetensors& file) noexcept {
   const std::string r(detect_h3_root(file));
-  return !file.has(r + "adaln_t_table") && file.has(r + "time_embedder.proj_in.weight");
+  return !file.has(r + "adaln_t_table") && has_legacy_time_embedder(file);
 }
 
 inline bool is_adaln_key(std::string_view key) noexcept { return key.ends_with("adaln_proj.linear"); }

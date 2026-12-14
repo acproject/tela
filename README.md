@@ -14,7 +14,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4
 | <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
-> **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
+> **Supported GPUs:** Official release builds target **NVIDIA RTX 30 / 40 / 50 series** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). `sm_75` Turing is an untested compatibility target, and **V100 / `sm_70` is available only from source as an experimental compatibility backend** with INT8/BF16 fallbacks; see [Volta (`sm_70`) notes](#volta-sm70-source-only). `sm_80` A100/H100 and older GPUs are not supported.
 
 *We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝*
 
@@ -687,6 +687,21 @@ ctest --test-dir build -L cpu --output-on-failure
 ```
 
 For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
+
+</details>
+
+<details id="volta-sm70-source-only">
+<summary><strong>Volta V100 (`sm_70`) source-only compatibility notes</strong></summary>
+
+V100 must use **CUDA 12.x** (`sm_70` was removed in CUDA 13) and a dedicated single-architecture build:
+
+```bash
+cmake --preset sm70 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
+cmake --build --preset sm70 --parallel 4
+ctest --test-dir build/sm70 -L cpu --output-on-failure
+```
+
+The compatibility backend reuses the normal engine but emulates missing Turing/Ampere matrix instructions. It is much slower than the tensor-core paths on supported GPUs and has not passed full model/visual parity. Use an **INT8 or BF16** checkpoint/stack; FP8/FP4/NVFP4, Spark, W4A4, and VAE INT4 are unavailable. W4A8 and model families other than H3 are not validated on V100. Ideogram `dit=int8` fails before weight loading because its D256 QKV+RoPE fusion requires sm_80+; `dit=bf16` remains unvalidated. Video encoding falls back to FP16 convolution and the 3D convolution path is a direct implementation rather than the optimized CUTLASS path. Explicitly pass `--spark off` and `--cuda-graph off` for the first validation run.
 
 </details>
 
