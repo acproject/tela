@@ -1,9 +1,11 @@
 #include "check.h"
 #include "core/check.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -266,14 +268,52 @@ void check_swiglu_quant_case(int m, int h, int k, bool with_bias, bool emit_act,
   }
 }
 
+void bench_swiglu_quant_sm70(Rng& rng) {
+  if (gpu::read(0).cc >= 80) throw check::Skip{"sm70 fallback benchmark; native fused path on this GPU"};
+  for (const auto& [m, h, k] : {std::array{277, 14336, 5376}, std::array{277, 8192, 2048},
+                                std::array{1024, 14336, 5376}}) {
+    const Int8DeviceWeight fc1(test_gpu::rand_uniform_f32(rng, sz(2 * h, k), 0.05), 2 * h, k);
+    DeviceBuf<bf16> x_dev(test_gpu::rand_bf16(rng, sz(m, k), 0.5));
+    DeviceBuf<std::uint8_t> x_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, k));
+    const linear::Coded cx =
+        linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, x_dev.ptr, m, k, x_codes.ptr, 0);
+    DeviceBuf<bf16> act(sz(m, h));
+    DeviceBuf<std::uint8_t> ref_codes(linear::coded_bytes(linear::Format::int8, linear::Input::plain, m, h));
+    DeviceBuf<std::uint8_t> got_codes(ref_codes.bytes());
+    DeviceBuf<std::uint8_t> scratch(linear::int8::swiglu_quant_scratch_bytes(m, h));
+
+    const int warmup = 2, iters = 5;
+    const double split_ms = test_gpu::bench_ms(
+        [&] {
+          linear::multiply_swiglu(linear::Format::int8, linear::Path::base, cx, fc1.view, act.ptr, 0);
+          linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, act.ptr, m, h,
+                           ref_codes.ptr, 0);
+        },
+        warmup, iters);
+    const double fallback_ms = test_gpu::bench_ms(
+        [&] { linear::int8::multiply_swiglu_quantize(cx, fc1.view, got_codes.ptr, scratch.ptr, 0); }, warmup, iters);
+    const double flops = 4.0 * double(m) * h * k;  // fc1 only: 2 * (2h) * k
+    std::printf("  [bench cc%d] m=%-4d h=%-5d k=%-5d split=%7.2f ms fallback=%7.2f ms speedup=%.2fx "
+                "fc1=%.1f TFLOP/s\n",
+                gpu::read(0).cc, m, h, k, split_ms, fallback_ms, split_ms / fallback_ms, flops / (fallback_ms * 1e9));
+    require(fallback_ms <= split_ms * 1.10 + 0.05, "sm70 swiglu_quant fallback is >10% slower than split path");
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
   return test_gpu::run("kernels_linear_norm", [&] {
-    bool fast = false;
-    for (int i = 1; i < argc; ++i)
+    bool fast = false, bench = false;
+    for (int i = 1; i < argc; ++i) {
       if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+      if (std::strcmp(argv[i], "--bench-sm70") == 0) bench = true;
+    }
     Rng rng(20261127);
+    if (bench) {
+      bench_swiglu_quant_sm70(rng);
+      return;
+    }
     if (fast) {
       for (const Case& c : {Case{1, 1024, 0, 1, false}, {128, 1024, 0, 128, true}, {200, 1024, 64, 37, false}})
         check_case(c, rng);

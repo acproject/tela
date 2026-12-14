@@ -1963,6 +1963,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
+  if (kernels::device_cc() < 80) return round_up(std::size_t(rows) * h * sizeof(__nv_bfloat16), std::size_t(256));
   return round_up(std::size_t(rows) * sizeof(unsigned), std::size_t(256)) +
          round_up(std::size_t(rows) * std::size_t(h / 256) * sizeof(float), std::size_t(256)) +
          std::size_t(DualSwiGLUQuant::max_persistent_ctas) * 128 * 128 * sizeof(__nv_bfloat16);
@@ -1976,6 +1977,12 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   const CodedBuf out = coded_at(fc2_codes_mem, m, h);
   if (m == 0) return out.view();
+  if (kernels::device_cc() < 80) {
+    __nv_bfloat16* act = act_out ? act_out : static_cast<__nv_bfloat16*>(scratch_f32);
+    multiply_swiglu(x, w, act, stream);
+    quantize_to<false>(Activations<Input::plain>{act}, out.codes, out.scale, m, h, false, 0, stream);
+    return out.view();
+  }
   auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_f32);
   const std::size_t peak_bytes = round_up(std::size_t(m) * sizeof(unsigned), std::size_t(256));
   const std::size_t gpeak_bytes = round_up(std::size_t(m) * std::size_t(h / 256) * sizeof(float), std::size_t(256));
